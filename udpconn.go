@@ -5,11 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	pkgerr "github.com/pkg/errors"
 	"golang.org/x/net/ipv4"
 )
 
@@ -33,6 +34,7 @@ type UDPConn struct {
 	standalone bool
 	needCheck  int //ln 产生独立UDPConn 在connect 时, socket 已经缓存的数据字节长度, 这些数据需要检查地址是否正确。
 	token      []byte
+	authData   []byte
 	lconn      *net.UDPConn
 	pc         *ipv4.PacketConn
 	raddr      *net.UDPAddr
@@ -45,19 +47,33 @@ type UDPConn struct {
 	undrainedBufferMux  sync.Mutex
 	lastUndrainedBuffer MyBuffer //在不要求一次性MyBuffer的内容的时候，没读完的就放在lastUndrainedBuffer 里
 
-	txBlocked   bool //发送时，是否会阻塞, 默认为true, 即阻塞
-	txqueue     chan MyBuffer
-	txqueuelen  int
-	txPackets   int64
-	txDropPkts  int64
-	txDropBytes int64
-	rxqueue     chan MyBuffer
-	rxqueueB    chan []byte
-	rxhandler   func([]byte)
-	rxqueuelen  int
-	rxPackets   int64
-	rxDropPkts  int64
-	rxDropBytes int64
+	txBlocked      bool //发送时，是否会阻塞, 默认为true, 即阻塞
+	txqueue        chan MyBuffer
+	txqueuelen     int
+	txPackets      int64
+	txDropPkts     int64
+	txDropBytes    int64
+	txDataPkts     int64
+	requestDataSeq bool
+	dataSeqEnabled bool
+	txSeq          uint64
+	rxDataPkts     int64
+	peerStats      ConnStats
+	peerStatsMu    sync.RWMutex
+	rxqueue        chan MyBuffer
+	rxqueueB       chan []byte
+	rxhandler      func([]byte)
+	rxqueuelen     int
+	rxPackets      int64
+	rxDropPkts     int64 //rxDropPkts虽然用了atomic.AddInt64 来增加,但只是偶发增长, 伪共享对周边字段的读写影响不大。
+	rxDropBytes    int64
+
+	rxSeqInited     uint32
+	rxNextSeq       uint64
+	rxGapPkts       uint64
+	rxLatePkts      uint64
+	seqStatsStarted uint32
+
 	readBatchs  int //表示是否需要单独为此conn 后台起goroutine来批量读
 	writeBatchs int //表示是否需要单独为此conn 后台起goroutine来批量写
 	maxBufSize  int
@@ -142,6 +158,24 @@ func WithTxBlocked(b bool) UDPConnOpt {
 	}
 }
 
+func WithAuthData(data []byte) UDPConnOpt {
+	return func(u *UDPConn) {
+		u.authData = cloneBytes(data)
+	}
+}
+
+func WithDataSeqRequest(b bool) UDPConnOpt {
+	return func(u *UDPConn) {
+		u.requestDataSeq = b
+	}
+}
+
+func withDataSeqEnabled(b bool) UDPConnOpt {
+	return func(u *UDPConn) {
+		u.dataSeqEnabled = b
+	}
+}
+
 // listener accept 得到 udpc conn 后, 不想跟listener 的txBlocked 属性一样，可以设置此接口来设置发送时是否可以阻塞。默认是true,是阻塞的。
 func (uc *UDPConn) SetTxBlocked(b bool) {
 	uc.txBlocked = b
@@ -149,18 +183,21 @@ func (uc *UDPConn) SetTxBlocked(b bool) {
 
 func NewUDPConn(ln *Listener, lconn *net.UDPConn, standalone bool, raddr *net.UDPAddr, opts ...UDPConnOpt) *UDPConn {
 	uc := &UDPConn{ln: ln, lconn: lconn, raddr: raddr, dead: make(chan struct{}, 1), txBlocked: txqueueBlocked,
-		rxqueuelen:  1024, //接收的队列可以适当大一点, 避免突发流量丢包, 特别是ln 批量读数据后，put 到指定UDPConn的rxqueue 时是非阻塞的。
-		txqueuelen:  512,
-		readBatchs:  defaultBatchs,
-		writeBatchs: defaultBatchs,
-		maxBufSize:  defaultMaxPacketSize,
-		oneshotRead: true, //默认为true, udp 就应该是oneshotRead
-		standalone:  standalone,
+		rxqueuelen:     1024, //接收的队列可以适当大一点, 避免突发流量丢包, 特别是ln 批量读数据后，put 到指定UDPConn的rxqueue 时是非阻塞的。
+		txqueuelen:     512,
+		readBatchs:     defaultBatchs,
+		writeBatchs:    defaultBatchs,
+		maxBufSize:     defaultMaxPacketSize,
+		oneshotRead:    true, //默认为true, udp 就应该是oneshotRead
+		standalone:     standalone,
+		requestDataSeq: ln == nil && traceClientDataSeq, //主动发起的client 由traceClientDataSeq来设置，server 由traceServerDataSeq 来设置，但最终由client hello报文决定是否开启seq trace
+		logger:         gLogger,
 	}
 	uc.rxhandler = uc.handlePacket //原始非batch模式: readLoop()-->handlePacket()-->rxhandler
 	for _, opt := range opts {
 		opt(uc)
 	}
+	InitPool(uc.maxBufSize, DefaultPoolStatEnable)
 	uc.rxqueue = make(chan MyBuffer, uc.rxqueuelen)
 	uc.rxqueueB = make(chan []byte, uc.rxqueuelen)
 	uc.pc = ipv4.NewPacketConn(lconn)
@@ -175,27 +212,27 @@ func NewUDPConn(ln *Listener, lconn *net.UDPConn, standalone bool, raddr *net.UD
 		//server accept's UDPConn need to alloc space for saving token
 		uc.token = make([]byte, tokenSize)
 	}
-	gLogger.Infof("new UDPConn:%v\n", uc)
+
+	uc.logger.Infof("new UDPConn:%v\n", uc)
 	return uc
 }
-func (c *UDPConn) isTokenData(data []byte) bool {
-	return len(data) == tokenSize && bytes.Equal(data, c.token[:tokenSize])
-}
 
-// 握手, 目前暂时只发送一次magic. 不会重复发送, 避免服务器收到两次相同的magic。
-// TODO: 服务器保存token,每次收到tokenSize的数据就要判断是否是client重复发送的握手数据, 还是正常业务数据。(DONE)
+// 握手报文使用 frameTypeHello/frameTypeHelloAck，避免控制报文和业务报文混淆。
 func (c *UDPConn) handshake(_ context.Context) error {
-	//_, err := c.lconn.WriteTo(c.token[:], c.raddr)
-	_, err := c.lconn.Write(c.token[:])
+	hello, err := encodeHelloFrame(c.token[:], c.authData, true, c.requestDataSeq)
+	if err != nil {
+		return err
+	}
+	_, err = c.lconn.Write(hello)
 	if err != nil {
 		gLogger.Errorf("send token err:%v", err)
 		return err
 	}
-	buf := make([]byte, len(c.token))
+	buf := make([]byte, c.maxBufSize)
 	c.lconn.SetDeadline(time.Now().Add(time.Second * 2))
 	defer c.lconn.SetDeadline(time.Time{})
 	//_, raddr, err := c.lconn.ReadFrom(buf)
-	_, err = c.lconn.Read(buf)
+	n, err := c.lconn.Read(buf)
 	if err != nil {
 		if e, ok := err.(net.Error); ok && e.Temporary() {
 			//todo
@@ -203,7 +240,9 @@ func (c *UDPConn) handshake(_ context.Context) error {
 		return err
 	}
 
-	if bytes.Equal(buf, c.token[:]) {
+	ack, ok := decodeHelloAckFrame(buf[:n])
+	if ok && bytes.Equal(ack.Token, c.token[:]) {
+		c.setDataSeqEnabled(ack.DataSeqEnabled)
 		return nil
 	}
 	return fmt.Errorf("token not match")
@@ -256,7 +295,7 @@ func (c *UDPConn) Close() error {
 	if c.standalone && c.lconn != nil {
 		c.lconn.Close()
 	}
-	log.Printf("udpx client:%v, %s->%s, close over\n", c.client, c.LocalAddr().String(), c.RemoteAddr().String())
+	c.logger.Errorf("udpx client:%v, %s->%s, close over\n", c.client, c.LocalAddr().String(), c.RemoteAddr().String())
 	return nil
 }
 
@@ -276,7 +315,61 @@ var ErrShortRead = errors.New("short Read error, Read(buf) should parameters buf
 func (c *UDPConn) Read(buf []byte) (n int, err error) {
 	//客户端读模式(应该判断是否是独立收发的)，又不启用batch, 就一个个读
 	if /*c.client*/ c.standalone && c.readBatchs == 0 {
-		return c.lconn.Read(buf)
+		raw := make([]byte, c.maxBufSize)
+		for {
+			rn, err := c.lconn.Read(raw)
+			if err != nil {
+				return 0, err
+			}
+			_, typ, payload, ok := decodeFrame(raw[:rn])
+			if !ok {
+				continue
+			}
+			switch typ {
+			case frameTypeData:
+				n = copy(buf, payload)
+				if n < len(payload) && c.oneshotRead {
+					return n, fmt.Errorf("user_buf_len:%d, have copyed:%d, remain:%d, %w", len(buf), n, len(payload)-n, ErrShortRead)
+				}
+				c.rxPackets++
+				c.rxDataPkts++
+				return n, nil
+			case frameTypeDataSeq:
+				payload, ok := c.decodeDataSeqPayload(payload)
+				if !ok {
+					continue
+				}
+				n = copy(buf, payload)
+				if n < len(payload) && c.oneshotRead {
+					return n, fmt.Errorf("user_buf_len:%d, have copyed:%d, remain:%d, %w", len(buf), n, len(payload)-n, ErrShortRead)
+				}
+				c.rxPackets++
+				c.rxDataPkts++
+				return n, nil
+			case frameTypeHello:
+				hello, ok := decodeHelloPayload(payload)
+				if c.ln != nil && ok && bytes.Equal(hello.Token, c.token[:]) {
+					ack, err := encodeHelloAckFrame(c.token[:], SessionPolicy{EnableDataSeq: c.dataSeqEnabled})
+					if err != nil {
+						return 0, err
+					}
+					if _, err := c.writeRaw(ack); err != nil {
+						return 0, err
+					}
+				}
+			case frameTypePing:
+				if _, err := c.writeControlFrame(frameTypePong, payload); err != nil {
+					return 0, err
+				}
+			case frameTypeClose:
+				c.Close()
+				return 0, ErrConnClosed
+			case frameTypeStats:
+				if stats, err := decodeStatsPayload(payload); err == nil {
+					c.setPeerStats(stats)
+				}
+			}
+		}
 	}
 	user_buf_len := len(buf)
 	//这里有两种处理，
@@ -309,6 +402,8 @@ func (c *UDPConn) Read(buf []byte) (n int, err error) {
 			return 0, errors.New("rxqueueB closed")
 		}
 		n = copy(buf, b)
+		c.rxPackets++
+		c.rxDataPkts++
 		return
 	case b, ok := <-c.rxqueue: //MyBuffer rxqueue
 		if !ok {
@@ -347,17 +442,101 @@ func (c *UDPConn) Read(buf []byte) (n int, err error) {
 	}
 }
 func (c *UDPConn) WriteTo(b []byte, addr net.Addr) (n int, err error) {
-	return c.lconn.WriteTo(b, addr)
+	fb, err := c.newDataFrameBuffer(b)
+	if err != nil {
+		return 0, pkgerr.WithMessage(err, "new data frame buffer failed")
+	}
+	_, err = c.lconn.WriteTo(fb.Bytes(), addr)
+	Release(fb)
+	if err != nil {
+		return 0, err
+	}
+	c.txDataPkts++
+	return len(b), nil
 }
 func (c *UDPConn) Write(b []byte) (n int, err error) {
+	fb, err := c.newDataFrameBuffer(b)
+	if err != nil {
+		return 0, pkgerr.WithMessage(err, "new data frame buffer failed")
+	}
+	_, err = c.writeFrameBuffer(fb)
+	if err != nil {
+		return 0, err
+	}
+	c.txDataPkts++
+	return len(b), nil
+}
+
+func (c *UDPConn) writeControlFrame(typ byte, payload []byte) (n int, err error) {
+	return c.writeRaw(encodeFrame(typ, payload))
+}
+
+func (c *UDPConn) writeFrameBuffer(b MyBuffer) (n int, err error) {
+	if c.standalone {
+		if c.writeBatchs > 0 {
+			n = len(b.Bytes())
+			err = c.PutTxQueue(b, c.txBlocked)
+			if err != nil {
+				if err != ErrTxQueueFull {
+					Release(b)
+				}
+				return 0, err
+			}
+			return n, nil
+		}
+
+		// 普通非batch模式, 直接发送
+		n, err = c.lconn.Write(b.Bytes())
+		Release(b)
+		if err != nil {
+			atomic.AddInt64(&c.txDropPkts, 1)
+		} else {
+			c.txPackets++
+		}
+		return
+	}
+
+	//the conn that accepted by listener
+	//由listener accept产生的UDPConn, 发送前判断是否是关闭状态. dial 产生UDPConn，如果已经关闭，底层socket 会报错返回，不需要判断
+	if c.closed {
+		Release(b)
+		return 0, ErrConnClosed
+	}
+	if c.ln.WriteBatchAble() {
+		b.SetAddr(c.raddr)
+		n = len(b.Bytes())
+		err = c.ln.PutTxQueue(b, c.txBlocked)
+		if err != nil {
+			if err != ErrTxQueueFull {
+				Release(b)
+			}
+			atomic.AddInt64(&c.txDropPkts, 1)
+			return 0, err
+		}
+		c.txPackets++
+		return n, nil
+	}
+	n, err = c.lconn.WriteTo(b.Bytes(), c.raddr)
+	Release(b)
+	if err != nil {
+		atomic.AddInt64(&c.txDropPkts, 1)
+		atomic.AddInt64(&c.ln.txDropPkts, 1)
+	} else {
+		c.txPackets++
+		c.ln.txPackets++
+	}
+	return
+}
+
+func (c *UDPConn) writeRaw(b []byte) (n int, err error) {
 	//client conn, 应该是判断是否独立收发的
 	if /*c.client*/ c.standalone {
 		if c.writeBatchs > 0 {
-			return c.WriteWithBatch(b)
+			return c.writeRawWithBatch(b)
 		}
 		n, err = c.lconn.Write(b)
 		if err != nil {
-			c.txDropPkts++
+			atomic.AddInt64(&c.txDropPkts, 1)
 		} else {
 			c.txPackets++
 		}
@@ -370,12 +549,12 @@ func (c *UDPConn) Write(b []byte) (n int, err error) {
 		return 0, ErrConnClosed
 	}
 	if c.ln.WriteBatchAble() {
-		return c.WriteWithBatch(b)
+		return c.writeRawWithBatch(b)
 	}
 	n, err = c.lconn.WriteTo(b, c.raddr)
 	if err != nil {
-		c.txDropPkts++
-		c.ln.txDropPkts++
+		atomic.AddInt64(&c.txDropPkts, 1)
+		atomic.AddInt64(&c.ln.txDropPkts, 1)
 	} else {
 		c.txPackets++
 		c.ln.txPackets++
@@ -383,8 +562,37 @@ func (c *UDPConn) Write(b []byte) (n int, err error) {
 	return
 }
 
+func (c *UDPConn) LocalStats() ConnStats {
+	return ConnStats{
+		TxPackets:   uint64(c.txDataPkts),
+		RxPackets:   uint64(c.rxDataPkts),
+		RxDropPkts:  uint64(atomic.LoadInt64(&c.rxDropPkts)),
+		TxDropPkts:  uint64(atomic.LoadInt64(&c.txDropPkts)),
+		TimestampMs: nowUnixMilli(),
+	}
+}
+
+func (c *UDPConn) PeerStats() ConnStats {
+	c.peerStatsMu.RLock()
+	defer c.peerStatsMu.RUnlock()
+	return c.peerStats
+}
+
+func (c *UDPConn) SendStats() error {
+	return nil //暂时不发送stats
+	// _, err := c.writeControlFrame(frameTypeStats, encodeStatsPayload(c.LocalStats()))
+	// return err
+}
+
+func (c *UDPConn) setPeerStats(s ConnStats) {
+	c.peerStatsMu.Lock()
+	c.peerStats = s
+	c.peerStatsMu.Unlock()
+}
+
 func (c *UDPConn) writeBatchLoop() {
-	defer log.Printf("client %v, writeBatchLoop quit", c.pc.LocalAddr())
+	defer c.logger.Errorf("client %v, writeBatchLoop quit", c.pc.LocalAddr())
+
 	bw, _ := NewPCBioWriter(c.pc, c.writeBatchs)
 	if c.txqueue == nil {
 		c.txqueue = make(chan MyBuffer, c.txqueuelen)
@@ -409,7 +617,7 @@ func (c *UDPConn) PutTxQueue(b MyBuffer, blocked bool) error {
 	case c.txqueue <- b:
 		c.txPackets++ //统计发送的包数,但是不是很严谨,因为这不能代表已经发送出去了。
 	default:
-		c.txDropPkts++
+		atomic.AddInt64(&c.txDropPkts, 1)
 		//c.txDropBytes += int64(len(b.Bytes()))
 		Release(b)
 		return ErrTxQueueFull
@@ -422,9 +630,9 @@ func (c *UDPConn) String() string {
 	if c.ln != nil {
 		lnString = fmt.Sprintf("listener id:%v", c.ln.id)
 	}
-	return fmt.Sprintf("isClient:%v, standalone:%v, %s, laddr:%v, raddr:%v, oneshotRead:%v, rwbatch(%d,%d), rxtxqueue(%d,%d), rx:%d, rxDrop:%d(%d), tx:%d, txDrop:%d(%d), txBlocked:%v",
-		c.client, c.standalone, lnString, c.lconn.LocalAddr(), c.raddr, c.oneshotRead, c.readBatchs, c.writeBatchs, c.rxqueuelen, c.txqueuelen,
-		c.rxPackets, c.rxDropPkts, c.rxDropBytes, c.txPackets, c.txDropPkts, c.txDropBytes, c.txBlocked)
+	return fmt.Sprintf("isClient:%v, standalone:%v, %s, laddr:%v, raddr:%v, oneshotRead:%v, dataSeq:%v, rwbatch(%d,%d), rxtxqueue(%d,%d), rx:%d, rxDrop:%d(%d), tx:%d, txDrop:%d(%d), txBlocked:%v",
+		c.client, c.standalone, lnString, c.lconn.LocalAddr(), c.raddr, c.oneshotRead, c.dataSeqEnabled, c.readBatchs, c.writeBatchs, c.rxqueuelen, c.txqueuelen,
+		c.rxPackets, atomic.LoadInt64(&c.rxDropPkts), c.rxDropBytes, c.txPackets, atomic.LoadInt64(&c.txDropPkts), c.txDropBytes, c.txBlocked)
 }
 
 // 重写对象MarshalJSON方法，返回的内容要符合{"key": "value"}的json Marshal 后的格式,

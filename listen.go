@@ -1,6 +1,7 @@
 package udpx
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -34,7 +35,7 @@ type LnCfgOptions func(*ListenConfig)
 
 func WithReuseport(b bool) LnCfgOptions {
 	return func(lc *ListenConfig) {
-		lc.Reuseport = true
+		lc.Reuseport = b
 	}
 }
 
@@ -69,6 +70,12 @@ func CfgLogger(l Logger) LnCfgOptions {
 	}
 }
 
+func WithAuthPolicy(fn AuthPolicyFunc) LnCfgOptions {
+	return func(lc *ListenConfig) {
+		lc.authPolicy = fn
+	}
+}
+
 type ListenConfig struct {
 	network string
 	addr    string
@@ -80,6 +87,7 @@ type ListenConfig struct {
 	MaxPacketSize int
 	OneshotRead   bool //默认为true, 影响到listenner 产生的conn 的Read()行为
 	logger        Logger
+	authPolicy    AuthPolicyFunc
 }
 
 type UdpListen struct {
@@ -106,6 +114,7 @@ func DefaultLnConfig() ListenConfig {
 		TxBlocked:     true,
 		OneshotRead:   true,
 		logger:        StdLogger{Logger: log.New(log.Writer(), log.Prefix(), log.Flags())},
+		authPolicy:    defaultAuthPolicy,
 	}
 }
 
@@ -153,6 +162,8 @@ func NewUdpListen(ctx context.Context, network, addr string, opts ...LnCfgOption
 	if err != nil {
 		return nil, err
 	}
+
+	go ln.StartDebugStatsLoop(ctx, DefaultDebugStatsInterval)
 	return ln, nil
 }
 
@@ -167,7 +178,8 @@ func (ln *UdpListen) Start() error {
 	for i := 0; i < cfg.ListenerNum; i++ {
 		l, err := NewListener(ln.ctx, cfg.network, cfg.addr,
 			WithId(i), WithLnBatchs(cfg.Batchs), WithLnMaxPacketSize(cfg.MaxPacketSize),
-			WithLogger(ln.logger), LnWithOneshotRead(cfg.OneshotRead), LnWithTxBlocked(cfg.TxBlocked))
+			WithLogger(ln.logger), LnWithOneshotRead(cfg.OneshotRead), LnWithTxBlocked(cfg.TxBlocked),
+			LnWithAuthPolicy(cfg.authPolicy))
 		if err != nil {
 			return pkgerr.Wrapf(err, "NewListener %d fail", i)
 		}
@@ -298,6 +310,7 @@ type Listener struct {
 	dead           chan struct{}
 	closed         bool
 	oneshotRead    bool //默认为true, udp 就应该是oneshotRead, 即业务层传进来的buff 必须足够大，能一次性读完一个udp报文
+	authPolicy     AuthPolicyFunc
 }
 type ListenerOpt func(*Listener)
 
@@ -343,11 +356,18 @@ func LnWithTxBlocked(b bool) ListenerOpt {
 	}
 }
 
+func LnWithAuthPolicy(fn AuthPolicyFunc) ListenerOpt {
+	return func(l *Listener) {
+		l.authPolicy = fn
+	}
+}
+
 func NewListener(ctx context.Context, network, addr string, opts ...ListenerOpt) (*Listener, error) {
-	l := &Listener{batchs: defaultBatchs, maxPacketSize: defaultMaxPacketSize, mode: gMode, txBlocked: txqueueBlocked, txqueuelen: defaultTxQueueLen}
+	l := &Listener{batchs: defaultBatchs, maxPacketSize: defaultMaxPacketSize, mode: gMode, txBlocked: txqueueBlocked, txqueuelen: defaultTxQueueLen, dead: make(chan struct{}, 1), authPolicy: defaultAuthPolicy}
 	for _, opt := range opts {
 		opt(l)
 	}
+	InitPool(l.maxPacketSize, DefaultPoolStatEnable)
 	l.accept = make(chan *UDPConn, 512)
 
 	var lc = net.ListenConfig{
@@ -423,6 +443,8 @@ func NewListener(ctx context.Context, network, addr string, opts ...ListenerOpt)
 		//read one packet by one syscall
 		go l.readLoop()
 	}
+	//debugStatsLoop
+	//go l.StartDebugStatsLoop(ctx, DefaultDebugStatsInterval, gLogger)
 	return l, nil
 }
 
@@ -475,17 +497,70 @@ func (l *Listener) handlePacket(addr net.Addr, data []byte) {
 		return
 	}
 
-	//重传的握手token数据？
-	if uc.isTokenData(data) {
-		if _, err := uc.lconn.WriteTo(data, addr); err != nil {
-			l.logger.Errorf("%v, token:%v, write to addr:%v, err:%v", l, addr, uc.token, addr, err)
-		}
-		return //token数据不能忘上送了
+	_, typ, payload, ok := decodeFrame(data)
+	if !ok {
+		l.logger.Warnf("%v, drop invalid udpx frame from addr:%v, len:%d", l, addr, len(data))
+		return
 	}
 
-	if uc.rxhandler != nil {
-		uc.rxhandler(data)
+	switch typ {
+	case frameTypeData:
+		if uc.rxhandler != nil {
+			uc.rxhandler(payload)
+		}
+	case frameTypeDataSeq:
+		payload, ok := uc.decodeDataSeqPayload(payload)
+		if !ok {
+			return
+		}
+		if uc.rxhandler != nil {
+			uc.rxhandler(payload)
+		}
+	case frameTypeHello:
+		hello, ok := decodeHelloPayload(payload)
+		if ok && bytes.Equal(hello.Token, uc.token[:]) {
+			ack, err := encodeHelloAckFrame(uc.token[:], SessionPolicy{EnableDataSeq: uc.dataSeqEnabled})
+			if err != nil {
+				l.logger.Errorf("%v, token:%v, encode hello ack err:%v", l, uc.token, err)
+				return
+			}
+			if _, err := uc.lconn.WriteTo(ack, addr); err != nil {
+				l.logger.Errorf("%v, token:%v, write to addr:%v, err:%v", l, addr, uc.token, addr, err)
+			}
+		}
+	case frameTypePing:
+		if _, err := uc.lconn.WriteTo(encodeFrame(frameTypePong, payload), addr); err != nil {
+			l.logger.Errorf("%v, pong write to addr:%v, err:%v", l, addr, err)
+		}
+	case frameTypeStats:
+		if stats, err := decodeStatsPayload(payload); err == nil {
+			uc.setPeerStats(stats)
+		}
+	case frameTypeClose:
+		uc.Close()
 	}
+}
+
+func (l *Listener) authorizeHello(hello helloFrame, laddr, raddr *net.UDPAddr) (SessionPolicy, bool, error) {
+	authPolicy := l.authPolicy
+	if authPolicy == nil {
+		authPolicy = defaultAuthPolicy
+	}
+	policy, ok, err := authPolicy(AuthInfo{
+		Token:             cloneBytes(hello.Token),
+		AuthData:          cloneBytes(hello.AuthData),
+		LocalAddr:         cloneUDPAddr(laddr),
+		RemoteAddr:        cloneUDPAddr(raddr),
+		ClientCanDataSeq:  hello.ClientCanDataSeq,
+		ClientWantDataSeq: hello.ClientWantDataSeq,
+	})
+	if err != nil || !ok {
+		return SessionPolicy{}, false, err
+	}
+	if !hello.ClientCanDataSeq {
+		policy.EnableDataSeq = false
+	}
+	return policy, true, nil
 }
 
 func (l *Listener) getUDPConn(addr net.Addr, data []byte) (uc *UDPConn, isCtrlData bool) {
@@ -500,24 +575,30 @@ func (l *Listener) getUDPConn(addr net.Addr, data []byte) (uc *UDPConn, isCtrlDa
 	v, ok := l.clients.Load(key)
 	if !ok {
 		//new client? check token
-		if len(data) != tokenSize {
+		hello, ok := decodeHelloFrame(data)
+		if !ok {
 			return nil, true
 		}
-		ok, err := VerifyToken(data)
+		policy, ok, err := l.authorizeHello(hello, l.LocalAddr().(*net.UDPAddr), udpaddr)
 		if !ok {
-			l.logger.Errorf("getUDPConn, VerifyToken err:%v, remote:%v", err, addr)
+			l.logger.Errorf("getUDPConn, auth policy reject err:%v, remote:%v", err, addr)
 			return nil, true
 		}
 
 		//new udpConn, 由listener 产生的conn, 发送数据时，有listener conn 批量发送，所以这里要设置batchs = 0, 其实设不设置都可以
 		// 如果listener 设置了oneshotRead, 那么它产生是UDPConn 也应该设置oneshotRead
-		uc = NewUDPConn(l, l.lconn, false, udpaddr, WithBatchs(0), WithMaxPacketSize(l.maxPacketSize), WithOneshotRead(l.oneshotRead), WithTxBlocked(l.txBlocked))
-		n := copy(uc.token[:], data)
+		uc = NewUDPConn(l, l.lconn, false, udpaddr, WithBatchs(0), WithMaxPacketSize(l.maxPacketSize), WithOneshotRead(l.oneshotRead), WithTxBlocked(l.txBlocked), withDataSeqEnabled(policy.EnableDataSeq))
+		n := copy(uc.token[:], hello.Token)
 		if n != tokenSize {
 			panic(fmt.Sprintf("%v, token:%v, copy token fail, n:%d, tokenSize:%d", l, uc.token, n, tokenSize))
 		}
 
-		if _, err := uc.lconn.WriteTo(data, addr); err != nil {
+		ack, err := encodeHelloAckFrame(hello.Token, policy)
+		if err != nil {
+			l.logger.Errorf("%v, token:%v, encode hello ack err:%v", l, uc.token, err)
+			return nil, true
+		}
+		if _, err := uc.lconn.WriteTo(ack, addr); err != nil {
 			l.logger.Errorf("%v, token:%v, write to addr:%v, err:%v", l, addr, uc.token, addr, err)
 			return nil, true
 		}
@@ -526,6 +607,10 @@ func (l *Listener) getUDPConn(addr net.Addr, data []byte) (uc *UDPConn, isCtrlDa
 		atomic.AddInt64(&l.clientCount, 1)
 		//这里如何阻塞, 会影响后面的处理，但是这个理论上不会阻塞，阻塞说明程序负载很大了
 		l.accept <- uc
+		if uc.dataSeqEnabled {
+			uc.startSeqStatsLoopOnce()
+		}
+
 		return uc, true
 	}
 	uc = v.(*UDPConn)
@@ -577,6 +662,7 @@ func (l *Listener) Addr() net.Addr {
 func (l *Listener) Close() error {
 	l.Lock()
 	if l.closed {
+		l.Unlock()
 		return ErrLnClosed
 	}
 	l.closed = true
@@ -606,7 +692,7 @@ func (l *Listener) Close() error {
 
 func (l *Listener) String() string {
 	return fmt.Sprintf("udpx listener, id:%d, batchs:%d, oneshotRead:%v, local:%s://%s, rx:%d, rxDrop:%d, tx:%d, txDrop:%d, txBlocked:%v",
-		l.id, l.batchs, l.oneshotRead, l.LocalAddr().Network(), l.LocalAddr().String(), l.rxPackets, l.rxDropPkts, l.txPackets, l.txDropPkts, l.txBlocked)
+		l.id, l.batchs, l.oneshotRead, l.LocalAddr().Network(), l.LocalAddr().String(), l.rxPackets, atomic.LoadInt64(&l.rxDropPkts), l.txPackets, atomic.LoadInt64(&l.txDropPkts), l.txBlocked)
 }
 func (l *Listener) ShortString() string {
 	return fmt.Sprintf("udpx listener, id:%d, local:%s://%s", l.id, l.LocalAddr().Network(), l.LocalAddr().String())
@@ -673,9 +759,10 @@ func (ln *UdpListen) checkExpire() error {
 				ccs := l.ListClientConns()
 				l.updateClientExpire(len(ccs))
 				for _, c := range ccs {
-					if c.rxDropPkts > c.check.lastRxDropPkts {
-						c.check.lastRxDropPkts = c.rxDropPkts
-						ln.logger.Warnf("conn:%v, lastRxDropPkts:%d, rxDropPkts:%d\n", c, c.check.lastRxDropPkts, c.rxDropPkts)
+					rxDropPkts := atomic.LoadInt64(&c.rxDropPkts)
+					if rxDropPkts > c.check.lastRxDropPkts {
+						c.check.lastRxDropPkts = rxDropPkts
+						ln.logger.Warnf("conn:%v, lastRxDropPkts:%d, rxDropPkts:%d\n", c, c.check.lastRxDropPkts, rxDropPkts)
 					}
 					if c.check.lastRxPkts != c.rxPackets || c.check.lastAliveAt.IsZero() {
 						c.check.lastRxPkts = c.rxPackets

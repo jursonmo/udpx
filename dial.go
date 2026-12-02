@@ -1,10 +1,12 @@
 package udpx
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log"
 	"net"
+	"sync/atomic"
 
 	pkgerr "github.com/pkg/errors"
 	"golang.org/x/net/ipv4"
@@ -39,9 +41,6 @@ func DialWithOpt(ctx context.Context, network, laddr, raddr string, opts ...UDPC
 	}
 
 	c := NewUDPConn(nil, lconn, true, ra, opts...)
-	// if c.rxhandler != nil {
-	// 	go c.ReadBatchLoop(c.rxhandler)
-	// }
 	err = c.handshake(ctx)
 	if err != nil {
 		c.Close()
@@ -51,7 +50,6 @@ func DialWithOpt(ctx context.Context, network, laddr, raddr string, opts ...UDPC
 	if c.standalone {
 		if c.readBatchs > 0 {
 			//go uc.ReadBatchLoop(uc.rxhandler)
-			InitPool(c.maxBufSize, DefaultPoolStatEnable)
 			go c.readBatchLoopv2()
 		}
 		if c.writeBatchs > 0 {
@@ -62,6 +60,8 @@ func DialWithOpt(ctx context.Context, network, laddr, raddr string, opts ...UDPC
 	}
 
 	gLogger.Infof("ok, started UDPConn:%v", c)
+	//StartDebugStatsLoop 里会定时打印UDPConn的状态，方便观察和调试
+	go c.StartDebugStatsLoop(ctx, DefaultDebugStatsInterval, c.logger)
 	return c, nil
 }
 
@@ -108,9 +108,9 @@ func (c *UDPConn) readBatchLoopv2() error {
 	rms := make([]ipv4.Message, c.readBatchs)
 	buffers := make([]MyBuffer, c.readBatchs)
 	n := len(rms)
-	log.Printf("client:%v->%v,read batchs:%d, maxPacketSize:%d, readLoopv2(use MyBuffer)....",
+	c.logger.Infof("client:%v->%v,read batchs:%d, maxPacketSize:%d, readLoopv2(use MyBuffer)....",
 		c.LocalAddr(), c.RemoteAddr(), c.readBatchs, c.maxBufSize)
-	defer func() { log.Printf("%v readBatchLoopv2 quit, err:%v", c, err) }()
+	defer func() { c.logger.Errorf("%v readBatchLoopv2 quit, err:%v", c, err) }()
 
 	checkLen := int(0)
 	//检查
@@ -143,7 +143,8 @@ func (c *UDPConn) readBatchLoopv2() error {
 				if checkLen < c.needCheck {
 					checkLen += rms[i].N
 					//为了避免独立UPConn在bind 和 connect 之间已经有数据到来，所以这里要检查下数据的源IP是否是connect的IP
-					if !rms[i].Addr.(*net.UDPAddr).IP.Equal(c.raddr.IP) {
+					raddr := rms[i].Addr.(*net.UDPAddr)
+					if raddr.Port != c.raddr.Port || !raddr.IP.Equal(c.raddr.IP) { //要检查远端的端口号是否一致
 						gLogger.Warnf("readBatchLoopv2 client:%v->%v, drop pkt, pkt srcIP:%v, but UDPConn remoteIP:%v\n", c.LocalAddr(), c.RemoteAddr(), rms[i].Addr, c.raddr)
 						continue
 					}
@@ -156,37 +157,89 @@ func (c *UDPConn) readBatchLoopv2() error {
 
 func (c *UDPConn) PutRxQueue2(b MyBuffer) error {
 	//check control packet or data packet, if control packet, then handle it, else put to rxqueue
-	//TODO: 可以在业务数据上再加一个头部来区分业务数据和控制数据
-	if c.isTokenData(b.Bytes()) {
-		// UDPConn已经创建，一般不会再收到握手报文token data, 但是对端可能重传, 所以这里需要处理
-		gLogger.Warnf("repeat recv token data:%v, client:%v->%v \n", b.Bytes(), c.LocalAddr(), c.RemoteAddr())
-		//fixbug: 客户端的UDPConn收到重复 token，直接丢弃，绝对不能再 Write(token) 给server, 否则 client/server 都会互相 echo token 数据，导致死循环打印:repeat recv token data:
-		if c.ln == nil {
+	_, typ, payload, ok := decodeFrame(b.Bytes())
+	if !ok {
+		gLogger.Warnf("drop invalid udpx frame, len:%d, client:%v->%v\n", len(b.Bytes()), c.LocalAddr(), c.RemoteAddr())
+		Release(b)
+		return nil
+	}
+
+	switch typ {
+	case frameTypeData:
+		if !trimFrameHeader(b) {
+			// payloadBuffer := GetMyBuffer(len(payload))
+			// if _, err := payloadBuffer.Write(payload); err != nil {
+			// 	Release(payloadBuffer)
+			// 	Release(b)
+			// 	return err
+			// }
+			// Release(b)
+			// b = payloadBuffer
+			panic("trimFrameHeader failed")
+		}
+	case frameTypeDataSeq:
+		if _, ok := c.decodeDataSeqPayload(payload); !ok {
 			Release(b)
 			return nil
 		}
-		//回复token握手数据
-		//_, err := c.lconn.Write(b.Bytes()) //服务端产生的UDPConn, 如果不绑定对端地址, 则Write会失败, 需要使用WriteTo方法, 指定对端地址
-		_, err := c.Write(b.Bytes()) //c.Write() 里会根据具体情况调用相应的发送方法。
-		if err != nil {
-			gLogger.Errorf("reply token data failed, err:%v, client:%v->%v \n", err, c.LocalAddr(), c.RemoteAddr())
+		if !trimFrameHeaderN(b, frameHeaderLen+dataSeqHeaderLen) {
+			Release(b)
+			panic("trimFrameHeaderN data seq failed")
+		}
+	case frameTypeHello:
+		// 服务端连接收到重复 Hello，说明客户端可能没收到 HelloAck，可以重发 ack；客户端侧直接丢弃。
+		hello, ok := decodeHelloPayload(payload)
+		if c.ln != nil && ok && bytes.Equal(hello.Token, c.token[:]) {
+			ack, err := encodeHelloAckFrame(c.token[:], SessionPolicy{EnableDataSeq: c.dataSeqEnabled})
+			if err != nil {
+				Release(b)
+				return err
+			}
+			_, err = c.writeRaw(ack)
+			Release(b)
+			return err
 		}
 		Release(b)
+		return nil
+	case frameTypeHelloAck:
+		Release(b)
+		return nil
+	case frameTypePing:
+		_, err := c.writeControlFrame(frameTypePong, payload)
+		Release(b)
 		return err
+	case frameTypePong:
+		Release(b)
+		return nil
+	case frameTypeClose:
+		Release(b)
+		c.Close()
+		return nil
+	case frameTypeStats:
+		if stats, err := decodeStatsPayload(payload); err == nil {
+			c.setPeerStats(stats)
+		}
+		Release(b)
+		return nil
+	default:
+		gLogger.Warnf("drop unknown udpx frame type:%d, client:%v->%v\n", typ, c.LocalAddr(), c.RemoteAddr())
+		Release(b)
+		return nil
 	}
 
 	//非阻塞模式,避免某个UDPConn 的数据没有被处理而阻塞了listener 或者 UDPConn 继续接受数据
 	select {
 	case c.rxqueue <- b:
 		c.rxPackets += 1
+		c.rxDataPkts += 1
 	default:
-		c.rxDropPkts += 1
+		rxDropPkts := atomic.AddInt64(&c.rxDropPkts, 1)
 		//c.rxDropBytes += int64(len(b.Bytes()))
 
 		//iperf跑流量测试时,iperf显示丢包很多,但服务端这里没有打印, 压力测试了很久才打印一次,所以这里导致丢包的
-		if c.rxDropPkts&127 == 0 {
+		if rxDropPkts == 1 || rxDropPkts&127 == 0 {
 			//panic(fmt.Errorf("notice udpxConn:%v, rxDropPkts:%d\n", c, c.rxDropPkts))
-			gLogger.Warnf("notice udpxConn:%v, rxDropPkts:%d\n", c, c.rxDropPkts)
+			gLogger.Warnf("notice udpxConn:%v, rxDropPkts:%d\n", c, rxDropPkts)
 		}
 		Release(b)
 		return ErrRxQueueFull

@@ -21,15 +21,6 @@ func (l *Listener) readBatchLoopv2() error {
 	l.logger.Infof("%v, started with readLoopv2(use MyBuffer)....\n", l)
 	defer func() { l.logger.Errorf("%v, readLoopv2(use MyBuffer) quit, err:%v\n", l, err) }()
 
-	// if IP_PKTINFO_ENABLE {
-	// 	for {
-	// 		if err := l.getUDPConnByOOB(); err != nil {
-	// 			l.logger.Errorf("getUDPConnByOOB err:%v\n", err)
-	// 			return err
-	// 		}
-	// 	}
-	// }
-
 	rms := make([]ipv4.Message, l.batchs)
 	for i := 0; i < l.batchs; i++ {
 		rms[i].Buffers = make([][]byte, 1)               //提前分配好rms[i].Buffers[0], 避免接收数据时每次都分配,导致产生很多小对象
@@ -92,6 +83,7 @@ func (l *Listener) readBatchLoopv2() error {
 func (l *Listener) handleBuffer(dstAddr *net.UDPAddr, addr net.Addr, b MyBuffer) {
 	if dstAddr != nil {
 		l.CreateUDPConnByDstAddr(dstAddr, addr, b.Bytes())
+		Release(b)
 		return
 	}
 
@@ -103,15 +95,17 @@ func (l *Listener) handleBuffer(dstAddr *net.UDPAddr, addr net.Addr, b MyBuffer)
 	//只统计非ctrl数据的包数
 	if uc, isCtrlData := l.getUDPConn(addr, b.Bytes()); uc != nil && !isCtrlData {
 		if err := uc.PutRxQueue2(b); err != nil {
-			l.rxDropPkts++
-			if l.rxDropPkts&127 == 0 {
+			rxDropPkts := atomic.AddInt64(&l.rxDropPkts, 1)
+			if rxDropPkts == 1 || rxDropPkts&127 == 0 {
 				//iperf跑流量测试时,iperf显示丢包很多, 但服务端这里没有打印, 说明不是rxqueue太小的问题。
-				l.logger.Warnf("notice listener:%v, rxDropPkts:%d\n", l, l.rxDropPkts)
+				l.logger.Warnf("notice listener:%v, rxDropPkts:%d\n", l, rxDropPkts)
 			}
 		} else {
 			l.rxPackets++
 		}
+		return
 	}
+	Release(b)
 }
 func (l *Listener) CreateUDPConnByDstAddr(laddr *net.UDPAddr, addr net.Addr, data []byte) {
 	//如何获取到了数据报文的目的地址，可以直接创建新的UDPConn
@@ -129,6 +123,7 @@ func (l *Listener) CreateUDPConnByDstAddr(laddr *net.UDPAddr, addr net.Addr, dat
 		n, err := b.Write(data)
 		if err != nil {
 			l.logger.Errorf("%v, MyBuffer Write data err:%v\n", l, err)
+			Release(b)
 			return
 		}
 		if n != len(data) {
@@ -136,10 +131,10 @@ func (l *Listener) CreateUDPConnByDstAddr(laddr *net.UDPAddr, addr net.Addr, dat
 		}
 
 		if err := uc.PutRxQueue2(b); err != nil {
-			l.rxDropPkts++
-			if l.rxDropPkts&127 == 0 {
+			rxDropPkts := atomic.AddInt64(&l.rxDropPkts, 1)
+			if rxDropPkts == 1 || rxDropPkts&127 == 0 {
 				//iperf跑流量测试时, iperf显示丢包很多, 但服务端这里没有打印, 说明不是rxqueue太小的问题。
-				l.logger.Warnf("notice listener:%v, rxDropPkts:%d\n", l, l.rxDropPkts)
+				l.logger.Warnf("notice listener:%v, rxDropPkts:%d\n", l, rxDropPkts)
 			}
 		} else {
 			l.rxPackets++
@@ -155,38 +150,46 @@ func (l *Listener) CreateUDPConnByDstAddr(laddr *net.UDPAddr, addr net.Addr, dat
 	// 	return
 	// }
 
-	//新的client数据, 第一个必须是握手报文token
-	if len(data) != tokenSize {
-		l.logger.Errorf("CreateUDPConnByDstAddr, first data len:%d is not tokenSize:%d, remote:%v", len(data), tokenSize, raddr)
+	//新的client数据, 第一个必须是握手 Hello 报文
+	hello, ok := decodeHelloFrame(data)
+	if !ok {
+		l.logger.Errorf("CreateUDPConnByDstAddr, first data is not hello frame, len:%d, remote:%v", len(data), raddr)
 		return
 	}
-	ok, err := VerifyToken(data)
+	policy, ok, err := l.authorizeHello(hello, laddr, raddr)
 	if !ok {
-		l.logger.Errorf("CreateUDPConnByDstAddr, VerifyToken err:%v, remote:%v", err, raddr)
+		l.logger.Errorf("CreateUDPConnByDstAddr, auth policy reject err:%v, remote:%v", err, raddr)
 		return
 	}
 
-	l.logger.Infof("CreateUDPConnByDstAddr, laddr=%s://%v, raddr:%v", laddr.Network(), laddr.String(), raddr)
 	lconn, err := l.newUDPConnBindAddr(laddr, raddr)
 	if err != nil {
+		l.logger.Infof("CreateUDPConnByDstAddr, laddr=%s://%v, raddr:%v, err:%v", laddr.Network(), laddr.String(), raddr, err)
 		panic(err)
 	}
 	//查看bind端口的情况: lsof -an -p $pid
 
-	uc := NewUDPConn(l, lconn, true, raddr, WithBatchs(l.batchs), WithMaxPacketSize(l.maxPacketSize), WithOneshotRead(l.oneshotRead), WithTxBlocked(l.txBlocked))
-	n := copy(uc.token[:], data)
+	uc := NewUDPConn(l, lconn, true, raddr, WithBatchs(l.batchs), WithMaxPacketSize(l.maxPacketSize),
+		WithOneshotRead(l.oneshotRead), WithTxBlocked(l.txBlocked), WithUCLogger(l.logger), withDataSeqEnabled(policy.EnableDataSeq))
+	n := copy(uc.token[:], hello.Token)
 	if n != tokenSize {
 		panic(fmt.Sprintf("%v, token:%v, copy token fail, n:%d, tokenSize:%d", l, uc.token, n, tokenSize))
 	}
 
-	//记录当前socket的接收缓冲区的数据字节数，这部分数据是需要检查其地址是否正确的.
+	//记录当前socket的接收缓冲区的数据字节数，这部分数据是需要检查其地址是否正确的. 因为 uc.lconn 创建的时候，bind 之前, 可能已经有其他client的数据到达了这个socket了，
 	uc.needCheck, err = getUDPSocketLen(uc.lconn)
 	if err != nil {
 		panic(err)
 	}
 
 	//if _, err := uc.lconn.WriteTo(data, addr); err != nil {
-	if _, err := uc.lconn.Write(data); err != nil {
+	ack, err := encodeHelloAckFrame(hello.Token, policy)
+	if err != nil {
+		l.logger.Errorf("%v, token:%v, encode hello ack err:%v", l, uc.token, err)
+		lconn.Close()
+		return
+	}
+	if _, err := uc.lconn.Write(ack); err != nil {
 		l.logger.Errorf("%v, token:%v, write to addr:%v, err:%v", l, addr, uc.token, addr, err)
 		lconn.Close()
 		return
@@ -207,11 +210,14 @@ func (l *Listener) CreateUDPConnByDstAddr(laddr *net.UDPAddr, addr net.Addr, dat
 		go uc.writeBatchLoop()
 	}
 
-	l.logger.Infof("CreateUDPConnByDstAddr, listener:%v, new conn:%v, token:%v", l, addr, uc.token)
+	//l.logger.Infof("CreateUDPConnByDstAddr, listener:%v, new conn:%v, token:%v", l, uc, uc.token)
 	l.clients.Store(key, uc)
 	atomic.AddInt64(&l.clientCount, 1)
-	//这里如何阻塞, 会影响后面的处理，但是这个理论上不会阻塞，阻塞说明程序负载很大了
+	//TODO:这里如果阻塞, 会影响后面的处理，但是这个理论上不会阻塞，阻塞说明程序负载很大了
 	l.accept <- uc
+	if uc.dataSeqEnabled {
+		uc.startSeqStatsLoopOnce()
+	}
 }
 
 // 从辅助数据中解析目的地址
