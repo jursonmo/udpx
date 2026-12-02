@@ -19,4 +19,4 @@ udpx 的服务器运行linux, 可以服务所有的udp 客户端， 如果客户
 4. 跑iperf3 出现丢包时，先查看程序有没有统计到rxDropPkts和txDropPkts，tc -s qdisc show dev ${underlay 网卡}，查看网卡是否有丢包, 接受端查看/proc/net/udp 是否有丢包, nstat -az | egrep 'UdpInErrors|UdpRcvbufErrors|UdpInCsumErrors|TcpExtTCPOFOQueue|TCPFastRetrans|TCPTimeouts' 统计情况, 
 
 #### TODO:
- 1. 优化udpx 的性能, UDP_SEGMENT: 可以减少系统调用、减少协议栈处理的报文数, 提高性能。
+ 1. 优化udpx 的性能, UDP_SEGMENT: 可以减少系统调用、减少协议栈处理的报文数, 提高性能。[sendmmsg-vs-gso(UDP_SEGMENT)](./sendmmsg-vs-gso(UDP_SEGMENT).md)
